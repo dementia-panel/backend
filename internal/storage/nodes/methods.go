@@ -4,8 +4,11 @@ import (
 	"context"
 	"dementia/backend/internal/lib/logger/with"
 	. "dementia/backend/internal/storage/shared"
+	"dementia/backend/internal/vpn"
 	"errors"
 	"log/slog"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func (s Repository) ReserveNode(ctx context.Context, requestID string, name, ip, token string, sshPort, vpnPort int, resetHostKey ...bool) (Node, error) {
@@ -149,19 +152,48 @@ func (s Repository) FinishNodeConnectionChange(ctx context.Context, requestID, i
 			WHERE id=$1 AND operation_stage='reconfiguring'`, id, failure)
 		return err
 	}
-	tag, err := s.DB.Exec(ctx, `UPDATE nodes SET
-		endpoint_host=CASE WHEN endpoint_host=host(ip) THEN NULL ELSE endpoint_host END,
-		endpoint_port=CASE WHEN endpoint_port=vpn_port THEN NULL ELSE endpoint_port END,
-		ip=$2,ssh_port=$3,vpn_port=$4,operation_stage='complete',error=NULL,
-		connection_ok=NULL,connection_checked_at=NULL
-		WHERE id=$1 AND operation_stage='reconfiguring'`, id, ip, sshPort, vpnPort)
-	if err != nil {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var previousIP string
+		var previousPort int
+		if err := tx.QueryRow(ctx, `SELECT host(ip),vpn_port FROM nodes WHERE id=$1 AND operation_stage='reconfiguring' FOR UPDATE`, id).Scan(&previousIP, &previousPort); err != nil {
+			return err
+		}
+		changed := previousIP != ip || previousPort != vpnPort
+		if changed {
+			if _, err := tx.Exec(ctx, `UPDATE subscriptions s SET removed_peer_last_handshake_at=greatest(s.removed_peer_last_handshake_at,history.connected_at)
+				FROM (SELECT subscription_id,max(last_handshake_at) AS connected_at FROM peers WHERE node_id=$1 GROUP BY subscription_id) history
+				WHERE s.id=history.subscription_id AND history.connected_at IS NOT NULL`, id); err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx, `SELECT public_key FROM peers WHERE node_id=$1 ORDER BY subscription_id,device_id FOR UPDATE`, id)
+			if err != nil {
+				return err
+			}
+			keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			for _, oldPublic := range keys {
+				private, public, err := vpn.KeyPair()
+				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `UPDATE peers SET private_key=$3,public_key=$4,
+					last_handshake_at=NULL,current_handshake_at=NULL,received_counter=0,sent_counter=0
+					WHERE node_id=$1 AND public_key=$2`, id, oldPublic, s.Vault.Seal(private), public); err != nil {
+					return err
+				}
+			}
+		}
+		_, err := tx.Exec(ctx, `UPDATE nodes SET
+			endpoint_host=CASE WHEN endpoint_host=host(ip) THEN NULL ELSE endpoint_host END,
+			endpoint_port=CASE WHEN endpoint_port=vpn_port THEN NULL ELSE endpoint_port END,
+			ip=$2,ssh_port=$3,vpn_port=$4,operation_stage='complete',error=NULL,
+			connection_ok=NULL,connection_checked_at=NULL,
+			revision=revision+CASE WHEN $5 THEN 1 ELSE 0 END
+			WHERE id=$1 AND operation_stage='reconfiguring'`, id, ip, sshPort, vpnPort, changed)
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNodeUnavailable
-	}
-	return nil
+	})
 }
 func (s Repository) UpdateNode(ctx context.Context, requestID string, id string, name *string, enabled *bool) (Node, error) {
 	const op = "internal/storage/nodes/UpdateNode"

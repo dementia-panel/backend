@@ -82,7 +82,7 @@ func TestNodeUpgradePreservesCredentials(t *testing.T) {
 	}
 }
 
-func TestNodeConnectionChangePreservesKeysAndEndpoint(t *testing.T) {
+func TestNodeConnectionChangeRotatesClientKeys(t *testing.T) {
 	pool := testdb.Pool(t, store.Migrate)
 	vault, _ := vpn.NewVault(make([]byte, 32))
 	repo := store.New(pool, vault)
@@ -109,6 +109,9 @@ func TestNodeConnectionChangePreservesKeysAndEndpoint(t *testing.T) {
 	}
 	before, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE peers SET last_handshake_at=now(),current_handshake_at=now() WHERE node_id=$1`, node.ID); err != nil {
 		t.Fatal(err)
 	}
 	oldIP := "203.0.113.12"
@@ -142,8 +145,19 @@ func TestNodeConnectionChangePreservesKeysAndEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.PrivateKey != after.PrivateKey || before.PublicKey != after.PublicKey || before.HeaderKey != after.HeaderKey || before.Address != after.Address || after.IP != "203.0.113.13" || after.Port != 51820 {
-		t.Fatal("client profile keys changed or new endpoint was not applied")
+	if before.PrivateKey == after.PrivateKey || before.PublicKey != after.PublicKey || before.HeaderKey != after.HeaderKey || before.Address != after.Address || after.IP != "203.0.113.13" || after.Port != 51820 {
+		t.Fatal("client key was not rotated or new endpoint was not applied")
+	}
+	var used bool
+	if err := pool.QueryRow(ctx, `SELECT last_handshake_at IS NOT NULL FROM peers WHERE node_id=$1`, node.ID).Scan(&used); err != nil || used {
+		t.Fatalf("changed endpoint retained used-key state: %v", err)
+	}
+	var retainedHistory bool
+	if err := pool.QueryRow(ctx, `SELECT removed_peer_last_handshake_at IS NOT NULL FROM subscriptions WHERE id=$1`, sub.ID).Scan(&retainedHistory); err != nil || !retainedHistory {
+		t.Fatalf("connection history was lost: %v", err)
+	}
+	if got.Revision <= node.Revision {
+		t.Fatal("node revision was not advanced to remove the old client key")
 	}
 	var storedPublic string
 	var storedHeader, storedToken []byte
@@ -153,6 +167,19 @@ func TestNodeConnectionChangePreservesKeysAndEndpoint(t *testing.T) {
 	gotHeader, err := vault.Open(storedHeader)
 	if err != nil || storedPublic != public || gotHeader != header || string(storedToken) != string(store.HashToken("agent-token")) {
 		t.Fatal("connection change altered node keys or agent token")
+	}
+	if _, err := repo.BeginNodeConnectionChange(ctx, requestID, node.ID, "203.0.113.13"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.FinishNodeConnectionChange(ctx, requestID, node.ID, "203.0.113.13", 2200, 51820, ""); err != nil {
+		t.Fatal(err)
+	}
+	sshOnly, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sshOnly.PrivateKey != after.PrivateKey {
+		t.Fatal("changing only the SSH port rotated the client key")
 	}
 }
 
