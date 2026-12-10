@@ -84,17 +84,19 @@ func (s Repository) RecoverInstallations(ctx context.Context, requestID string) 
 	_, err := s.DB.Exec(ctx, `UPDATE nodes SET status=CASE WHEN status='installing' THEN 'failed' ELSE status END,
  error=CASE WHEN operation_stage='removing' THEN 'remote cleanup interrupted; retry removal'
             WHEN operation_stage='upgrading' THEN 'node update interrupted; retry update'
+            WHEN operation_stage='reconfiguring' THEN 'node connection change interrupted; verify the VPN port on the VPS and retry'
             ELSE 'installation interrupted; submit credentials again' END,
  operation_stage=CASE WHEN operation_stage='removing' THEN 'remove_failed'
-                      WHEN operation_stage='upgrading' THEN 'upgrade_failed' ELSE operation_stage END
- WHERE status='installing' OR operation_stage IN ('removing','upgrading')`)
+                      WHEN operation_stage='upgrading' THEN 'upgrade_failed'
+                      WHEN operation_stage='reconfiguring' THEN 'reconfigure_failed' ELSE operation_stage END
+ WHERE status='installing' OR operation_stage IN ('removing','upgrading','reconfiguring')`)
 	return err
 }
 
 func (s Repository) BeginNodeUpgrade(ctx context.Context, requestID, id string) (Node, error) {
 	return ScanNode(s.DB.QueryRow(ctx, `UPDATE nodes SET operation_stage='upgrading',error=NULL
         WHERE id=$1 AND status='ready' AND retired_at IS NULL
-          AND operation_stage NOT IN ('upgrading','removing') RETURNING `+NodeColumns, id))
+          AND operation_stage NOT IN ('upgrading','removing','reconfiguring') RETURNING `+NodeColumns, id))
 }
 
 func (s Repository) VerifyUpgradeHostKey(ctx context.Context, requestID, id, key string) error {
@@ -118,6 +120,48 @@ func (s Repository) FinishNodeUpgrade(ctx context.Context, requestID, id, failur
 	_, err := s.DB.Exec(ctx, `UPDATE nodes SET operation_stage=$2,error=nullif($3,'')
         WHERE id=$1 AND operation_stage='upgrading'`, id, stage, failure)
 	return err
+}
+
+func (s Repository) BeginNodeConnectionChange(ctx context.Context, requestID, id, ip string) (Node, error) {
+	return ScanNode(s.DB.QueryRow(ctx, `UPDATE nodes SET operation_stage='reconfiguring',error=NULL
+		WHERE id=$1 AND status='ready' AND retired_at IS NULL
+		AND operation_stage NOT IN ('reconfiguring','upgrading','removing')
+		AND NOT EXISTS (SELECT 1 FROM nodes other WHERE other.ip=$2::inet AND other.id<>$1)
+		RETURNING `+NodeColumns, id, ip))
+}
+
+func (s Repository) VerifyConnectionChangeHostKey(ctx context.Context, requestID, id, key string) error {
+	var trusted bool
+	err := s.DB.QueryRow(ctx, `SELECT host_key<>'' AND host_key=$2 FROM nodes
+		WHERE id=$1 AND operation_stage='reconfiguring'`, id, key).Scan(&trusted)
+	if err != nil {
+		return err
+	}
+	if !trusted {
+		return ErrNodeUnavailable
+	}
+	return nil
+}
+
+func (s Repository) FinishNodeConnectionChange(ctx context.Context, requestID, id, ip string, sshPort, vpnPort int, failure string) error {
+	if failure != "" {
+		_, err := s.DB.Exec(ctx, `UPDATE nodes SET operation_stage='reconfigure_failed',error=$2
+			WHERE id=$1 AND operation_stage='reconfiguring'`, id, failure)
+		return err
+	}
+	tag, err := s.DB.Exec(ctx, `UPDATE nodes SET
+		endpoint_host=CASE WHEN endpoint_host=host(ip) THEN NULL ELSE endpoint_host END,
+		endpoint_port=CASE WHEN endpoint_port=vpn_port THEN NULL ELSE endpoint_port END,
+		ip=$2,ssh_port=$3,vpn_port=$4,operation_stage='complete',error=NULL,
+		connection_ok=NULL,connection_checked_at=NULL
+		WHERE id=$1 AND operation_stage='reconfiguring'`, id, ip, sshPort, vpnPort)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNodeUnavailable
+	}
+	return nil
 }
 func (s Repository) UpdateNode(ctx context.Context, requestID string, id string, name *string, enabled *bool) (Node, error) {
 	const op = "internal/storage/nodes/UpdateNode"

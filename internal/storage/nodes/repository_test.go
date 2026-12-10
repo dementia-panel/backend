@@ -82,6 +82,80 @@ func TestNodeUpgradePreservesCredentials(t *testing.T) {
 	}
 }
 
+func TestNodeConnectionChangePreservesKeysAndEndpoint(t *testing.T) {
+	pool := testdb.Pool(t, store.Migrate)
+	vault, _ := vpn.NewVault(make([]byte, 32))
+	repo := store.New(pool, vault)
+	ctx := t.Context()
+	const requestID = "node-connection-test"
+	node, err := repo.ReserveNode(ctx, requestID, "Moved", "203.0.113.12", "agent-token", 22, 1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.TrustNodeHostKey(ctx, requestID, node.ID, "agent-token", "trusted-key"); err != nil {
+		t.Fatal(err)
+	}
+	header, public, _ := vpn.KeyPair()
+	if err := repo.FinishInstall(ctx, requestID, node.ID, "agent-token", public, header, ""); err != nil {
+		t.Fatal(err)
+	}
+	user, err := repo.CreateUser(ctx, requestID, "endpoint-user", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := repo.CreateSubscription(ctx, requestID, user.ID, "Access", store.NewToken(), time.Now().Add(time.Hour), []string{node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIP := "203.0.113.12"
+	oldPort := 1234
+	if _, err := repo.SetNodeEndpoint(ctx, requestID, node.ID, &oldIP, &oldPort); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.BeginNodeConnectionChange(ctx, requestID, node.ID, "203.0.113.13"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.VerifyConnectionChangeHostKey(ctx, requestID, node.ID, "wrong-key"); err == nil {
+		t.Fatal("connection change accepted an untrusted host")
+	}
+	if _, err := repo.BeginNodeConnectionChange(ctx, requestID, node.ID, "203.0.113.13"); err == nil {
+		t.Fatal("concurrent connection change was accepted")
+	}
+	if err := repo.VerifyConnectionChangeHostKey(ctx, requestID, node.ID, "trusted-key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.FinishNodeConnectionChange(ctx, requestID, node.ID, "203.0.113.13", 2222, 51820, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Node(ctx, requestID, node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.IP != "203.0.113.13" || got.SSHPort != 2222 || got.VPNPort != 51820 || got.EndpointHost != nil || got.EndpointPort != nil {
+		t.Fatalf("wrong address after change: %+v", got)
+	}
+	after, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.PrivateKey != after.PrivateKey || before.PublicKey != after.PublicKey || before.HeaderKey != after.HeaderKey || before.Address != after.Address || after.IP != "203.0.113.13" || after.Port != 51820 {
+		t.Fatal("client profile keys changed or new endpoint was not applied")
+	}
+	var storedPublic string
+	var storedHeader, storedToken []byte
+	if err := pool.QueryRow(ctx, "SELECT public_key,header_key,agent_token_hash FROM nodes WHERE id=$1", node.ID).Scan(&storedPublic, &storedHeader, &storedToken); err != nil {
+		t.Fatal(err)
+	}
+	gotHeader, err := vault.Open(storedHeader)
+	if err != nil || storedPublic != public || gotHeader != header || string(storedToken) != string(store.HashToken("agent-token")) {
+		t.Fatal("connection change altered node keys or agent token")
+	}
+}
+
 func TestNodeOnlineUserCounts(t *testing.T) {
 	pool := testdb.Pool(t, store.Migrate)
 	vault, _ := vpn.NewVault(make([]byte, 32))

@@ -33,4 +33,5 @@ func Register(r chi.Router, repo store.Store, publicURL string, ctx context.Cont
 func RegisterUpgrade(r chi.Router, repo store.Store, ctx context.Context, workers *jobs.Group) {
 	h := &Handler{store: repo, context: ctx, workers: workers, installSlots: make(chan struct{}, 4)}
 	r.Post("/nodes/{id}/actions/upgrade", h.upgradeNode)
+	r.Put("/nodes/{id}/connection", h.changeNodeConnection)
 }

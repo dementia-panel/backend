@@ -266,6 +266,79 @@ func (h *Handler) upgradeNode(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.Respond(w, http.StatusAccepted, node)
 }
+
+func (h *Handler) changeNodeConnection(w http.ResponseWriter, r *http.Request) {
+	id := httpx.IDParam(w, r)
+	if id == "" {
+		return
+	}
+	var req struct {
+		IP       string `json:"ip"`
+		SSHPort  int    `json:"ssh_port"`
+		VPNPort  int    `json:"vpn_port"`
+		Login    string `json:"login"`
+		Password string `json:"password"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	ip, err := netip.ParseAddr(req.IP)
+	if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || req.SSHPort < 1 || req.SSHPort > 65535 || req.VPNPort < 1 || req.VPNPort > 65535 || !loginPattern.MatchString(req.Login) || req.Password == "" || len(req.Password) > 4096 || strings.ContainsAny(req.Password, "\r\n\x00") {
+		httpx.Failure(w, r, http.StatusBadRequest, "invalid node connection settings")
+		return
+	}
+	select {
+	case h.installSlots <- struct{}{}:
+	default:
+		httpx.Failure(w, r, http.StatusTooManyRequests, "all installation workers are busy")
+		return
+	}
+	requestID := middleware.GetReqID(r.Context())
+	newIP := ip.Unmap().String()
+	node, err := h.store.BeginNodeConnectionChange(r.Context(), requestID, id, newIP)
+	if err != nil {
+		<-h.installSlots
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.Failure(w, r, http.StatusConflict, "node is unavailable, busy, or IP is already registered")
+			return
+		}
+		httpx.HandleError(w, r, err)
+		return
+	}
+	input := provision.Request{ID: id, IP: newIP, SSHPort: req.SSHPort, VPNPort: req.VPNPort, Login: req.Login, Password: req.Password}
+	input.VerifyHostKey = func(ctx context.Context, key string) error {
+		return h.store.VerifyConnectionChangeHostKey(ctx, requestID, id, key)
+	}
+	finish := func(failure string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := h.store.FinishNodeConnectionChange(ctx, requestID, id, newIP, req.SSHPort, req.VPNPort, failure); err != nil {
+			slog.Error("failed to save node connection change", "node_id", id, sl.Err(err))
+			if failure == "" {
+				_ = h.store.FinishNodeConnectionChange(ctx, requestID, id, newIP, req.SSHPort, req.VPNPort, "VPS changed but panel update failed; check for a duplicate IP and retry")
+			}
+		}
+	}
+	if !h.workers.Start("node connection change", func() {
+		defer func() { <-h.installSlots }()
+		failure := "node connection change interrupted; check the VPS and retry"
+		defer func() { finish(failure) }()
+		ctx, cancel := context.WithTimeout(h.context, 3*time.Minute)
+		defer cancel()
+		if err := provision.ChangeConnection(ctx, input); err != nil {
+			failure = err.Error()
+		} else {
+			failure = ""
+		}
+		input.Password = ""
+	}) {
+		<-h.installSlots
+		finish("backend is shutting down")
+		httpx.Failure(w, r, http.StatusServiceUnavailable, "backend is shutting down")
+		return
+	}
+	httpx.Respond(w, http.StatusAccepted, node)
+}
 func (h *Handler) checkNode(w http.ResponseWriter, r *http.Request) {
 	const op = "internal/api/nodes/checkNode"
 	requestID := middleware.GetReqID(r.Context())

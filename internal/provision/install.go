@@ -115,6 +115,50 @@ test -s "$script"
 	}
 	return nil
 }
+
+func ChangeConnection(ctx context.Context, req Request) error {
+	var payload strings.Builder
+	payload.WriteString("set -Eeuo pipefail\n")
+	payload.WriteString("node_id=" + shellQuote(req.ID) + "\n")
+	payload.WriteString("vpn_port=" + shellQuote(strconv.Itoa(req.VPNPort)) + "\n")
+	payload.WriteString(`unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_PROJECT_NAME COMPOSE_FILE
+base=/opt/dementia
+test -d "$base" && test ! -L "$base" && test "$(cat "$base/node-id")" = "$node_id" || exit 72
+exec 8>/run/lock/dementia-node.lock
+flock -w 15 8
+exec 9>"$base/install.lock"
+flock -w 15 9
+cd "$base/bundle"
+test -s compose.yaml && test -s .env
+old_env=$(cat .env)
+old_key=$(docker compose exec -T node awg show awgp0 public-key)
+test -n "$old_key"
+old_port=$(sed -n 's/^VPN_PORT=//p' .env)
+if [ "$old_port" = "$vpn_port" ]; then exit 0; fi
+restore() {
+    printf '%s\n' "$old_env" > .env.rollback
+    mv .env.rollback .env
+    docker compose up -d --no-build --wait --wait-timeout 90 || true
+}
+trap restore ERR
+printf 'VPN_PORT=%s\n' "$vpn_port" > .env.next
+mv .env.next .env
+docker compose up -d --no-build --wait --wait-timeout 90
+test "$(docker compose exec -T node awg show awgp0 public-key)" = "$old_key"
+trap - ERR
+`)
+	if err := runSSH(ctx, req, payload.String(), io.Discard, io.Discard); err != nil {
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			if exit.ExitStatus() == 72 {
+				return errors.New("remote installation belongs to a different node")
+			}
+			return errors.New("could not verify or reconfigure the node on the VPS; check Docker and firewall settings")
+		}
+		return err
+	}
+	return nil
+}
 func runSSH(ctx context.Context, req Request, payload string, stdout, stderr io.Writer) error {
 	if req.VerifyHostKey == nil {
 		return errors.New("SSH server key verifier is not configured")
