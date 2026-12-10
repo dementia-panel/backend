@@ -496,8 +496,9 @@ func (h *Handler) setEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Host *string `json:"host"`
-		Port *int    `json:"port"`
+		Host        *string `json:"host"`
+		Port        *int    `json:"port"`
+		ReissueKeys bool    `json:"reissue_keys"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
@@ -514,7 +515,7 @@ func (h *Handler) setEndpoint(w http.ResponseWriter, r *http.Request) {
 		httpx.Failure(w, r, http.StatusBadRequest, "invalid endpoint port")
 		return
 	}
-	node, err := h.store.SetNodeEndpoint(r.Context(), requestID, id, req.Host, req.Port)
+	node, err := h.store.SetNodeEndpoint(r.Context(), requestID, id, req.Host, req.Port, req.ReissueKeys)
 	if err != nil {
 		httpx.HandleError(w, r, err)
 		return

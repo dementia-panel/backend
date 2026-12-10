@@ -183,6 +183,121 @@ func TestNodeConnectionChangeRotatesClientKeys(t *testing.T) {
 	}
 }
 
+func TestNodeEndpointChangeReissuesKeysForEveryDevice(t *testing.T) {
+	pool := testdb.Pool(t, store.Migrate)
+	vault, err := vpn.NewVault(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := store.New(pool, vault)
+	ctx := t.Context()
+	const requestID = "endpoint-device-test"
+	node, err := repo.ReserveNode(ctx, requestID, "Changed endpoint", "203.0.113.31", "agent-token", 22, 51820)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, public, err := vpn.KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.FinishInstall(ctx, requestID, node.ID, "agent-token", public, header, ""); err != nil {
+		t.Fatal(err)
+	}
+	user, err := repo.CreateUser(ctx, requestID, "two-devices", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := store.NewToken()
+	sub, err := repo.CreateSubscription(ctx, requestID, user.ID, "Access", token, time.Now().Add(time.Hour), []string{node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateDevice(ctx, requestID, user.ID, "Phone"); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := repo.PublicDevices(ctx, requestID, sub.ID, token)
+	if err != nil || len(devices) != 2 {
+		t.Fatalf("expected two devices: %v, %d", err, len(devices))
+	}
+	oldKeys := make(map[string]string)
+	for _, device := range devices {
+		profile, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID, device.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldKeys[device.ID] = profile.PrivateKey
+	}
+	previousState, err := repo.State(ctx, requestID, node.ID, "agent-token")
+	if err != nil || len(previousState.Peers) != 2 {
+		t.Fatalf("expected two original agent peers: %v, %d", err, len(previousState.Peers))
+	}
+	oldPublic := make(map[string]bool)
+	for _, peer := range previousState.Peers {
+		oldPublic[peer.PublicKey] = true
+	}
+	if _, err := pool.Exec(ctx, `UPDATE peers SET last_handshake_at=now(),current_handshake_at=now() WHERE node_id=$1`, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	host := "vpn.example.test"
+	port := 51821
+	changed, err := repo.SetNodeEndpoint(ctx, requestID, node.ID, &host, &port)
+	if err != nil || changed.Revision <= node.Revision {
+		t.Fatalf("endpoint change did not request node sync: %v", err)
+	}
+	servers, err := repo.PublicDeviceServers(ctx, requestID, sub.ID, token)
+	if err != nil || len(servers) != 2 {
+		t.Fatalf("expected two device-server entries: %v, %d", err, len(servers))
+	}
+	for _, server := range servers {
+		if server.LastConnectedAt != nil {
+			t.Fatalf("replacement key remains used for device %s", server.DeviceID)
+		}
+		profile, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID, server.DeviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if profile.PrivateKey == oldKeys[server.DeviceID] || profile.IP != host || profile.Port != port {
+			t.Fatalf("replacement profile is stale for device %s", server.DeviceID)
+		}
+		oldKeys[server.DeviceID] = profile.PrivateKey
+	}
+	newState, err := repo.State(ctx, requestID, node.ID, "agent-token")
+	if err != nil || len(newState.Peers) != 2 || newState.Revision <= previousState.Revision {
+		t.Fatalf("node did not receive replacement peers: %v, %d", err, len(newState.Peers))
+	}
+	for _, peer := range newState.Peers {
+		if oldPublic[peer.PublicKey] {
+			t.Fatal("old client key remains in the node configuration")
+		}
+	}
+	unchanged, err := repo.SetNodeEndpoint(ctx, requestID, node.ID, &host, &port)
+	if err != nil || unchanged.Revision != changed.Revision {
+		t.Fatalf("saving the same endpoint changed the revision: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE peers SET last_handshake_at=now() WHERE node_id=$1`, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	forced, err := repo.SetNodeEndpoint(ctx, requestID, node.ID, &host, &port, true)
+	if err != nil || forced.Revision <= unchanged.Revision {
+		t.Fatalf("forced reissue did not request node sync: %v", err)
+	}
+	for _, device := range devices {
+		profile, err := repo.ProfileForSubscription(ctx, requestID, sub.ID, node.ID, device.ID)
+		if err != nil || profile.PrivateKey == oldKeys[device.ID] {
+			t.Fatalf("forced reissue did not replace key for device %s: %v", device.ID, err)
+		}
+	}
+	servers, err = repo.PublicDeviceServers(ctx, requestID, sub.ID, token)
+	if err != nil || len(servers) != 2 {
+		t.Fatalf("expected two reissued device-server entries: %v, %d", err, len(servers))
+	}
+	for _, server := range servers {
+		if server.LastConnectedAt != nil {
+			t.Fatalf("forced reissue retained used-key state for device %s", server.DeviceID)
+		}
+	}
+}
+
 func TestNodeOnlineUserCounts(t *testing.T) {
 	pool := testdb.Pool(t, store.Migrate)
 	vault, _ := vpn.NewVault(make([]byte, 32))

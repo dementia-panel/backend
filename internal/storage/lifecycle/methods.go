@@ -186,10 +186,38 @@ func (s Repository) BulkUserEnabled(ctx context.Context, requestID string, ids [
 	})
 	return updated, err
 }
-func (s Repository) SetNodeEndpoint(ctx context.Context, requestID string, id string, host *string, port *int) (Node, error) {
+func (s Repository) SetNodeEndpoint(ctx context.Context, requestID string, id string, host *string, port *int, forceReissue ...bool) (Node, error) {
 	const op = "internal/storage/lifecycle/SetNodeEndpoint"
 	log := with.WithOpAndRequestID(slog.Default(), op, requestID)
 	log.Debug("repository operation")
-	return ScanNode(s.DB.QueryRow(ctx, `UPDATE nodes SET endpoint_host=$2,endpoint_port=$3
-			WHERE id=$1 AND retired_at IS NULL AND operation_stage<>'reconfiguring' RETURNING `+NodeColumns, id, host, port))
+	var result Node
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var previousHost, nodeIP string
+		var previousPort, vpnPort int
+		if err := tx.QueryRow(ctx, `SELECT coalesce(endpoint_host,host(ip)),coalesce(endpoint_port,vpn_port),host(ip),vpn_port
+			FROM nodes WHERE id=$1 AND retired_at IS NULL AND operation_stage<>'reconfiguring' FOR UPDATE`, id).
+			Scan(&previousHost, &previousPort, &nodeIP, &vpnPort); err != nil {
+			return err
+		}
+		newHost := nodeIP
+		if host != nil {
+			newHost = *host
+		}
+		newPort := vpnPort
+		if port != nil {
+			newPort = *port
+		}
+		reissue := previousHost != newHost || previousPort != newPort || len(forceReissue) > 0 && forceReissue[0]
+		if reissue {
+			if err := s.RotateNodeClientKeys(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		var err error
+		result, err = ScanNode(tx.QueryRow(ctx, `UPDATE nodes SET endpoint_host=$2,endpoint_port=$3,
+			revision=revision+CASE WHEN $4 THEN 1 ELSE 0 END
+			WHERE id=$1 AND retired_at IS NULL RETURNING `+NodeColumns, id, host, port, reissue))
+		return err
+	})
+	return result, err
 }

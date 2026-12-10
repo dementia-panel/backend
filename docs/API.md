@@ -1532,7 +1532,7 @@ Error body example (400):
 | Method | `PUT` |
 | URL | `https://panel.example.com/api/admin/nodes/{id}/endpoint` |
 
-Full replacement: omitted/null host or port resets that override. Send both null to use the server IP and configured VPN port.
+Full replacement: omitted/null host or port resets that override. Send both null to use the server IP and configured VPN port. A changed effective endpoint reissues client keys for every device. Set `reissue_keys` to true to reissue keys after an endpoint was already changed; old keys stop working after node synchronization.
 
 **URL parameters**
 
@@ -1546,6 +1546,7 @@ Full replacement: omitted/null host or port resets that override. Send both null
 | --- | --- | --- | --- |
 | host | string or null | No | VPN IP or dotted DNS name, up to 253 characters. Null resets the override. |
 | port | integer or null | No | VPN port, 1–65535; null resets the override. |
+| reissue_keys | boolean | No | Force reissue for all devices even when the endpoint is unchanged; defaults to false. |
 
 ```json
 {
@@ -4788,7 +4789,7 @@ HTTP/1.1 204 No Content
 | Метод | `PUT` |
 | URL | `https://panel.example.com/api/admin/nodes/{id}/endpoint` |
 
-Полная замена: отсутствие или null в host/port сбрасывает соответствующее переопределение. Оба null возвращают IP сервера и VPN-порт ноды.
+Полная замена: отсутствие или null в host/port сбрасывает соответствующее переопределение. Оба null возвращают IP сервера и VPN-порт ноды. При изменении фактического адреса ключи всех устройств перевыпускаются. Укажите `reissue_keys: true`, если адрес уже был изменён ранее; старые ключи перестанут работать после синхронизации ноды.
 
 **URL-параметры**
 
@@ -4802,6 +4803,7 @@ HTTP/1.1 204 No Content
 | --- | --- | --- | --- |
 | host | string or null | Нет | IP или DNS-имя VPN с точкой, до 253 символов. Null сбрасывает переопределение. |
 | port | integer or null | Нет | VPN-порт, 1–65535; null сбрасывает переопределение. |
+| reissue_keys | boolean | Нет | Принудительно перевыпустить ключи всех устройств без изменения адреса; по умолчанию false. |
 
 ```json
 {
